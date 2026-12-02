@@ -26,10 +26,10 @@ Arsprout が無い現場で、**側窓を開度%で位置制御する実行端**
 
 → 制御器は別モジュールにする。既存 `control.h`（ヒステリシス）はそのまま、新規 `window.h` を `-DWINDOW` で差し替え選択。共有部（net/MQTT/web/NVS/CommonConfig）は再利用。
 
-## 3. ハードウェア
+## 3. ハードウェア（Q1 確定: 単 Unit Relay ×2）
 
-- **2リレー必須**（開接点 / 閉接点）。M5 Unit 2-Relay もしくは単 Unit Relay ×2。AtomS3 の空き GPIO 2本を割当（既存 `relay_pin`=G2 を `open_pin`、もう1本を `close_pin`）。配線・ユニット選定は現物合わせ（**要決定 Q1**）。
-- **ハードウェア interlock 推奨**: 開/閉コイルが機械的に排他になる配線（両励磁を物理的に不能に）。ソフト interlock（§5-1）と二重化。
+- **単 M5 Unit Relay ×2**（手持ち流用）。既存 `relay_pin`=G2 を `open_pin`、AtomS3 の空き GPIO 1本を `close_pin` に割当。
+- **ソフト interlock 必須**（§5-1）。加えて**可能なら開/閉コイルを直列排他に配線してハード interlock も二重化**（両励磁を物理的に不能に）。
 - **active_high** は既存同様 config 可。boot = 両 OFF（モーター停止＝フェイルセーフ）。
 
 ## 4. 制御モデル（位置サーボ + dead-reckoning）
@@ -44,7 +44,7 @@ Arsprout が無い現場で、**側窓を開度%で位置制御する実行端**
   3. `|e| > deadband` → 方向決定（e>0 開 / e<0 閉）。ただし反転時は §5-2 の反転 dwell を挟む。
   4. 推定が端に到達 or 目標に到達したら停止。
 - **最小動作** `min_move_ms`: 変換後の走行時間が閾値未満の微小移動は無視（リレー・モーター保護）。
-- **homing（位置基準の確立）**: フィードバック無しなので boot 直後は位置不明。`home_on_boot=true` なら **閉方向に `travel_close_s + マージン(例20%)` 連続駆動して 0% に突き当て → pos=0 に確定**してから通常制御へ。homing 中は state=`homing` を publish。手動でモーターが動かされた/電源断で推定がずれた場合の再基準化手段（**要決定 Q2**: 定期再 homing の要否）。
+- **homing / 再ゼロ（Q2 確定: 全閉到達毎に自動再ゼロ）**: フィードバック無しなので boot 直後は位置不明。`home_on_boot=true` なら閉方向に `travel_close_s + マージン(例20%)` 連続駆動して 0% に突き当て → pos=0 に確定してから通常制御へ。さらに **通常運用でも目標 0% に到達し閉じきる度に、閉方向へマージン分だけ突き当てて pos=0 を再確定**（dead-reckoning ドリフトの自己補正、追加ハード不要）。homing/再ゼロ中は state=`homing` を publish。定期 homing は入れない。
 
 ## 5. 安全エンベロープ
 
@@ -79,9 +79,9 @@ NVS namespace は `winp-cfg`（relay 路の `relayp-cfg` と分離、同一チ�
 | `home_on_boot` | `hob` | true | 起動時 0% 突き当て基準化 |
 | `window_id` | `rid` | "1" | state/cmd topic id（既存流用） |
 
-## 7. MQTT インターフェース（DSL / UECS 連携）
+## 7. MQTT インターフェース（DSL / UECS 連携、Q4 確定）
 
-- **受信（目標開度）**: DSL executor → UECS `VenSdWinrcA`（開度%）→ **既存 UECS↔MQTT ブリッジ** → `<prefix>/<cat>/<type>` topic（`{value: <0-100>}`）を subscribe。sources.h の既存入力路をそのまま流用（値の意味が「センサ」→「目標%」に変わるだけ）。CCM UDP 16520 直受けも既存同様フォールバック可。
+- **受信（目標開度）= 絶対% 0–100 の setpoint のみ**。DSL executor `window_value()` が int 0–100 を返し、`close_all`・windward 風上閉・pulse(N%保持)・安全 cap は**全て executor 側で単一% に畳み込み済み**。→ **窓ノードは pulse 解釈も windward 判定も不要**、受けた絶対% に追従するだけ。DSL executor → UECS `VenSdWinrcA`（開度%）→ **既存 UECS↔MQTT ブリッジ** → `<prefix>/<cat>/<type>` topic（`{value: <0-100>}`）を subscribe。sources.h の既存入力路をそのまま流用（値の意味が「センサ」→「目標%」に変わるだけ）。CCM UDP 16520 直受けも既存同様フォールバック可。
 - **送信（状態）**: `<prefix>/window/<id>/state` に `{value: pos_pct, target, motor: "open|close|idle|homing|fault", homed: bool, reason}` を publish。
   - この **`pos_pct` publish が relay 路の gate 入力になる**（既存 config.h の「window % open topic を gate に」= co2 burner が窓開中は散布抑制、の口が自然に閉じる）。standalone 構成で relay ノードと窓ノードが MQTT だけで協調できる。
 - **cmd**: `<prefix>/window/<id>/cmd` に `{"mode":"auto|open|close|stop"}`（既存 applyCommand 拡張）。
@@ -137,10 +137,12 @@ FORCE_STOP / FORCE_OFF → 即両OFF
 - [ ] `<prefix>/window/<id>/state` の pos_pct を relay ノードの gate で消費し、窓開中にリレー抑制が働く（統合）。
 - [ ] 既定ビルド（`-DWINDOW` 無し）が従来リレー路のまま無変更で通る。
 
-## 12. 要決定（着手前に潰す）
+## 12. 決定事項（2026-12-02 確定）
 
-- **Q1 ハードウェア**: 2リレーの実体（Unit 2-Relay か 単 Unit Relay ×2）と GPIO 割当、ハード interlock の有無。
-- **Q2 再 homing**: 定期 or 全閉到達毎の再基準化を入れるか（dead-reckoning ドリフト対策）。入れないなら運用で許容する drift 量を決める。
-- **Q3 フェイルセーフ既定**: close 既定で良いか（嵐安全 vs 高温蒸れ）。ハウス/作物ごとに変える運用か。
-- **Q4 DSL 側**: executor が吐く `VenSdWinrcA` の値域・単位（0–100% で確定か）、pulse（N%でX秒保持）の扱いを窓ノードが解釈するか DSL に委ねるか。
-- **Q5 命名**: 同一 repo のバリアント（`-DWINDOW`）で確定だが、host 名/relay_id 既定や README 分割（窓向け節）の体裁。
+- **Q1 ハードウェア = 単 Unit Relay ×2（手持ち流用）**。空き GPIO 2本に開/閉接点。ソフト interlock 必須、可能なら開/閉コイルを直列排他に配線してハード interlock も二重化（§3）。
+- **Q2 再基準化 = 全閉到達毎に自動再ゼロ**。目標 0% で閉じきる度に閉方向へマージン分突き当てて pos=0 に再確定。閉指令は雨/夜で頻出するため自己補正が効き、追加ハード不要。定期 homing は不採用（§4 homing に統合）。
+- **Q3 通信断フェイルセーフ = close 既定 + /config 切替可**。全閉（嵐/構造保護優先、boot=de-energize と一致）。高温期の蒸れ risk があるため `failsafe_action` で hold/open にハウス・作物ごと変更可（§5-4）。
+- **Q4 DSL 連携 = 絶対開度 0–100% の setpoint のみ**（コード確認済み）。executor `window_value()` が int 0–100 を返し、`close_all`・windward 風上閉・pulse(N%保持)・安全 cap は**全て executor 側で単一% に畳み込み済み**。→ 窓ノードは pulse 解釈も windward 判定も不要、絶対% に追従する位置サーボだけ（§7）。
+- **Q5 命名 = `-DWINDOW` バリアント**。host名 `agri-window-poe-NN`、`window_id` 既定 `"win"`、state topic `<prefix>/window/win/state`（relay 路の `co2`/`relay` と非衝突）。README_ja/_en に「窓バリアント」節を追記。
+
+着手順: §9 の `window.h` 骨格（状態機械 + dead-reckoning + `motorDrive(open,close)`）→ config.h 窓フィールド → main.cpp 分岐 → 実機で §11 受け入れ基準。
